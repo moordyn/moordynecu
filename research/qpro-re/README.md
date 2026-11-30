@@ -1,6 +1,6 @@
-# Q-PRO+ / JP6 hardware reuse
+# Open JP6 — independent Q-PRO+ firmware research
 
-Goal: repurpose the user-owned Alientech JP6 programmer as an independent USB-to-CAN interface, then read the full BK1 Genesis Coupe SIM2K-141 ECU image before considering calibration writing. Related work: [automatic transmission research](../auto-trans-re/).
+Goal: create fully independent, reproducibly buildable, open-source firmware and host software for the user-owned Alientech JP6 programmer, starting with a generic USB-to-CAN interface and a verified full BK1 Genesis Coupe SIM2K-141 ECU read. Retaining vendor firmware or proprietary protocol files as runtime dependencies is not the goal. Related work: [automatic transmission research](../auto-trans-re/).
 
 ## Evidence
 
@@ -14,6 +14,7 @@ Goal: repurpose the user-owned Alientech JP6 programmer as an independent USB-to
 
 ## Read-first engineering sequence
 
+0. Prioritize USB-only installation research: analyze the legitimate manager update image and captured update traffic offline (see [USB update notes](usb-update.md)). Establish image layout, supported installation path and recovery before any replacement. If a documented USB-only route is not available, report that limitation rather than assuming it works.
 1. Identify transceiver part numbers and connector routing; map UART0 TX/RX, reset, ISP strap P2.10, ground, reference voltage and JTAG signals by unpowered continuity. Do not assume unpopulated header pinouts.
 2. Query the documented bootloader/debug identification without erase or unlock operations. If access is permitted, preserve and independently verify original internal flash. Determine whether external NAND contains essential state before considering permanent changes. If read protection prevents backup or RAM execution, stop; do not erase to gain access.
 3. If documented access permits, run a small volatile RAM-only diagnostic application; reset should return to original firmware. Start with UART heartbeat, then CAN receive in listen-only mode. Confirm clock and pin mux first. No vehicle attached during development.
@@ -28,3 +29,11 @@ Goal: repurpose the user-owned Alientech JP6 programmer as an independent USB-to
 - [SIM2K-141 full flash read / calibration write capability](https://ecutools.eu/publications/md-flasher-license-91-25052022/)
 
 This public repository intentionally excludes raw USB captures, private identifiers, original console software, extracted vendor files, tune files and flash images. No hardware operations have been performed as part of this documentation commit.
+
+## Open development requirements
+
+- Write original firmware and host code using documented MCU interfaces and appropriately licensed dependencies; do not redistribute vendor executables, update images or vehicle dumps.
+- Publish board revision compatibility, verified pin mappings, startup/linker layout, build instructions, firmware image checks and installation/recovery instructions as evidence becomes available.
+- Keep transport generic: CAN receive/listen-only first, followed by isolated-bench transport tests. ECU-specific readers are separate host modules. No claimed arbitrary-code USB execution until demonstrated.
+- Preserve original application/bootloader or obtain a verified recovery procedure before replacing firmware. Do not defeat read protection or authentication. No permanent hardware or ECU writes without explicit approval.
+- Publish source and reproducible tests before offering any installable binary. Select a software license after reviewing dependency compatibility.
