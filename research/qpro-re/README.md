@@ -1,0 +1,30 @@
+# Q-PRO+ / JP6 hardware reuse
+
+Goal: repurpose the user-owned Alientech JP6 programmer as an independent USB-to-CAN interface, then read the full BK1 Genesis Coupe SIM2K-141 ECU image before considering calibration writing. Related work: [automatic transmission research](../auto-trans-re/).
+
+## Evidence
+
+- PCB silkscreen ALIENTECH JP6_03; LPC2478FBD208 ARM7 MCU; external SDRAM and NAND.
+- USB VID:PID 0471:114A, vendor-defined HID, 64-byte interrupt reports, endpoints 01/81.
+- Python HID open succeeded. Original console capture: 61 requests, 61 responses, 1,191 incoming reports; all packet checksums validated.
+- Host framing: 10 channel length_be16 payload checksum8, padded to 64 bytes. Response: 30 length_be16 payload checksum8, followed by report padding. Checksum is additive modulo 256.
+- Stored-file transfer verified, but it is NOT a programmer firmware dump or a raw SIM2K-141 read. Raw CAN access is not established.
+- NXP documents two CAN controllers, UART0 ISP and JTAG. Actual transceiver population, pin routing and debug header functions require electrical verification.
+- The supplied console is not a demonstrated SIM2K-141 programming implementation. Device firmware replacement is a separate effort.
+
+## Read-first engineering sequence
+
+1. Identify transceiver part numbers and connector routing; map UART0 TX/RX, reset, ISP strap P2.10, ground, reference voltage and JTAG signals by unpowered continuity. Do not assume unpopulated header pinouts.
+2. Query the documented bootloader/debug identification without erase or unlock operations. If access is permitted, preserve and independently verify original internal flash. Determine whether external NAND contains essential state before considering permanent changes. If read protection prevents backup or RAM execution, stop; do not erase to gain access.
+3. If documented access permits, run a small volatile RAM-only diagnostic application; reset should return to original firmware. Start with UART heartbeat, then CAN receive in listen-only mode. Confirm clock and pin mux first. No vehicle attached during development.
+4. Add USB transport and offline/isolated-bench ISO-TP testing. Keep ECU-specific programming logic on the host initially.
+5. Research the SIM2K-141 read protocol; validate on a spare bench ECU with stable power, obtain two matching 2 MiB images and compare calibration identifiers against the reference ROM.
+6. Only later implement calibration writing, checksum verification, recovery and safe rejection of mismatched hardware. No ECU writes or permanent programmer changes without explicit approval.
+
+## References
+
+- [NXP LPC2478 datasheet](https://www.nxp.com/docs/en/data-sheet/LPC2478.pdf)
+- [NXP LPC24xx user manual](https://www.nxp.com/docs/en/user-guide/UM10237.pdf)
+- [SIM2K-141 full flash read / calibration write capability](https://ecutools.eu/publications/md-flasher-license-91-25052022/)
+
+This public repository intentionally excludes raw USB captures, private identifiers, original console software, extracted vendor files, tune files and flash images. No hardware operations have been performed as part of this documentation commit.
