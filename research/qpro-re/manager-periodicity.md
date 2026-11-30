@@ -1,0 +1,7 @@
+# Manager payload periodicity
+
+Offline analysis of original Manager.mng, stripping the confirmed 16-byte package header. Payload SHA256 a142933c598bb86ac559ec5dd2dd8bc4f1218f67381bac1317d022f59c49a0f3; 361520 bytes, divisible into 72304 five-byte groups.
+
+A Pearson homogeneity test comparing byte histograms for positions modulo each candidate period yields chi-square/degrees of freedom: period 2: 1.21; 3: 0.97; 4: 1.06; 5: 15.36 (chi-square 15665.3, df 1020); 8: 1.05; 10: 7.43; 15: 5.13; 16: 1.06; 20: 4.06; 32: 1.04. The pattern persists across chunks, with variation in strength. Position 0 alone is close to uniform (chi-square 257.0, df 255); positions 1–4 have entropy 7.9528, 7.9526, 7.9489 and 7.9518 bits/byte. Pairwise dependence between position 0 and each other position is measurable (Pearson chi-square/df approximately 3.51–3.61, exploratory sparse contingency tables). Simple same-group XOR, addition and subtraction using position 0 did not produce a clearly decoded stream. 72278 distinct aligned groups among 72304. PF0152.PRT length 6564 is not divisible by 5 and is not established to share this format.
+
+These are statistical observations, not a decoded format, cryptographic identification or an executable image. A hypothetical 5-to-4 representation would yield 289216 bytes; no proof that this is the actual decoded size. Investigate record structure offline; seek authorized original executable or documented development interface. No programmer operations performed or vendor payloads committed.
