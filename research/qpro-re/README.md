@@ -1,6 +1,6 @@
 # Open JP6 — independent Q-PRO+ firmware research
 
-Goal: create fully independent, reproducibly buildable, open-source firmware and host software for the user-owned Alientech JP6 programmer, starting with a generic USB-to-CAN interface and a verified full BK1 Genesis Coupe SIM2K-141 ECU read. Retaining vendor firmware or proprietary protocol files as runtime dependencies is not the goal. Related work: [automatic transmission research](../auto-trans-re/).
+Goal: create fully independent, reproducibly buildable, open-source firmware and host software for the user-owned Alientech JP6 programmer, specifically for the BK1 Hyundai Genesis Coupe 2.0T SIM2K-141 ECU. The initial release is a dedicated Genesis Coupe reader, followed by calibration writing and recovery. Generic adapters, other ECU families, J2534, and standalone touchscreen features are out of scope until the Genesis Coupe workflow is proven. Retaining vendor firmware or proprietary protocol files as runtime dependencies is not the goal. Related work: [automatic transmission research](../auto-trans-re/).
 
 ## Evidence
 
@@ -34,6 +34,6 @@ This public repository intentionally excludes raw USB captures, private identifi
 
 - Write original firmware and host code using documented MCU interfaces and appropriately licensed dependencies; do not redistribute vendor executables, update images or vehicle dumps.
 - Publish board revision compatibility, verified pin mappings, startup/linker layout, build instructions, firmware image checks and installation/recovery instructions as evidence becomes available.
-- Keep transport generic: CAN receive/listen-only first, followed by isolated-bench transport tests. ECU-specific readers are separate host modules. No claimed arbitrary-code USB execution until demonstrated.
+- Implement only the CAN and USB transport needed by the Genesis Coupe workflow: CAN receive/listen-only first, followed by isolated-bench transport tests. Avoid unnecessary general-purpose abstractions; future expansion is optional. No claimed arbitrary-code USB execution until demonstrated.
 - Preserve original application/bootloader or obtain a verified recovery procedure before replacing firmware. Do not defeat read protection or authentication. No permanent hardware or ECU writes without explicit approval.
 - Publish source and reproducible tests before offering any installable binary. Select a software license after reviewing dependency compatibility.
