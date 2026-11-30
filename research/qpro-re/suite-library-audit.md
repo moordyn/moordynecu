@@ -1,0 +1,11 @@
+# Alientech Suite library audit
+
+Offline inspection of supplied AlientechSuite_Setup.exe (SHA256 c799b5354d8f0d045c8fa50db5e2247317ec0810a32cc4c8b063605c75e88bb9) and previously unpacked blocks. Reopened installer and checked manifest and binary names. No installer or vendor DLL executed.
+
+- ENCDLL.dll (73216 bytes, SHA256 cdc5d7b050030af6e6e774e152e33865eb47601efad8c3b5b6fd5a39e3e9ed83) exports _Encrypt@8 RVA 1010 and _Decrypt@8 RVA 1050. Native x86 disassembly identifies a length-preserving byte transform using rotations and a repeating 256-byte table; embedded PDB path identifies KESS3. Offline compatibility trial against Manager payload and PF0152 produced entropy 7.99937 and 7.97507 respectively, versus original 7.99152 and 7.97244. No meaningful ASCII strings established; no verified legacy decoding. No table or transformed proprietary payload published.
+- CKSDLL.dll (1243136 bytes) exports CalcCks, NeedOri, Patch and SetDLLPath plus compiler support exports. No demonstrated JP6 manager checksum compatibility.
+- RSACryptoLib.dll (51200 bytes) contains AES_PRTDecrypt, AES_RTDecrypt, DecryptProtocol, DecryptOriginal, GetProtocolRandomMask, DoProtocolCRC32. AES_PRTDecrypt uses AES-256, 128-bit block size and supplied key. Strings identify KESS3 and PWG4. No established legacy compatibility.
+- DeviceCommunication.dll (141312 bytes) contains string DLL\DecoderLog.dll and decodeLog, along with KESS3, PWG4 and DUT_BOARD. DecoderLog.dll absent from unpacked installation manifest; no evidence it is a JP6 firmware decoder.
+- No literal Manager.mng, PWGCommand, Powergate3, Powergate 3, JP6 HID or ALIEN MSC_DEVICE references found in the previously extracted 104 blocks using case-insensitive ASCII and UTF-16LE scans. Absence of strings does not prove absence of support.
+
+No verified USB firmware readback or RAM execution mechanism. Modern Suite is not a substitute for a verified legacy Manager package. No hardware commands issued, no keys, vendor binaries or private payloads committed.
