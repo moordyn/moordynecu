@@ -60,3 +60,7 @@ USB access is not evidence that the application can be replaced via USB. Do not 
 - https://zadig.akeo.ie/ — generic Windows USB driver installer.
 
 No vendor firmware, cracked software, raw configuration payloads, device-specific identifiers, or vehicle dumps are included. This folder contains research notes only; no hardware operations were performed by this commit.
+
+## Follow-up capture results (2026-12-01)
+
+The Windows hardware run of usb_probe.py at commit e03f191 passed its offline self-test and returned version 0x0160, boot state 0x02, and K-line status response 4D 06 82 00 00 C9. The latter reports two zero status bytes, not demonstrated ECU communication. All 16 configuration frames across two passes validated. Page 0 changed 39/40 payload bytes; pages 1–7 changed 40/40 each (319/320 total). Both captures were saved locally as capture03.json. The data is non-repeatable and is not a verified restorable backup. Its transformation remains unidentified. Stop configuration probing for now; prioritize documented, volatile transport tests with no vehicle connected, then isolated bench diagnostics. USB bootloader entry and recovery remain unverified.
