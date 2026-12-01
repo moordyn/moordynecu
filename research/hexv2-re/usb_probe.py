@@ -81,18 +81,33 @@ def main():
                 if any(len(frame) != 44 or frame[2] != 0x0B for frame in current):
                     raise ValueError("Unexpected configuration response")
                 pages.append(current)
-            if pages[0] != pages[1]:
-                raise ValueError("Configuration reads differ; not saving as verified backup")
-            data = b"".join(frame[3:-1] for frame in pages[0])
+            matching = pages[0] == pages[1]
+            payloads = [[frame[3:-1] for frame in capture] for capture in pages]
+            differences = [
+                [offset for offset, (a, b) in enumerate(zip(first, second)) if a != b]
+                for first, second in zip(*payloads)
+            ]
             record = {
-                "description": "Opaque configuration only; not a flash or EEPROM dump",
-                "sha256_payload": hashlib.sha256(data).hexdigest(),
-                "pages": {str(i): frame.hex() for i, frame in enumerate(pages[0])},
+                "description": "Opaque configuration captures; not a restorable flash or EEPROM backup",
+                "matching": matching,
+                "captures": [
+                    {
+                        "sha256_payload": hashlib.sha256(b"".join(payload)).hexdigest(),
+                        "pages": {str(i): frame.hex() for i, frame in enumerate(capture)},
+                    }
+                    for capture, payload in zip(pages, payloads)
+                ],
+                "changed_offsets": {str(i): offsets for i, offsets in enumerate(differences)},
             }
             with args.backup.open("x", encoding="utf-8") as out:
                 json.dump(record, out, indent=2)
-            print("Verified matching configuration reads:", len(data), "bytes")
-            print("Saved private local backup:", args.backup)
+            print("Validated configuration frames: 16/16")
+            print("Matching captures:", matching)
+            for i, offsets in enumerate(differences):
+                print(f"PAGE {i}: {len(offsets)}/40 payload bytes changed")
+            print("Saved private local captures:", args.backup)
+            if not matching:
+                print("WARNING: non-repeatable data; not a verified restorable backup")
     finally:
         f.close()
 
