@@ -11,10 +11,11 @@
 #include <stddef.h>
 #include "framing.c"
 #include "rx_core.c"
+#include "listen_sample.h"
 void gf_spi_init(void);
 int gf_spi_exchange(void *,const uint8_t *,uint8_t *,size_t);
 
-#define BAUD_DIV 1u /* 230400 at inferred 7.3728 MHz, normal speed */
+#define BAUD_DIV 0u /* 460800 at inferred 7.3728 MHz, normal speed */
 #define DEADLINE_TICKS 30000u
 static struct gf_parser parser;
 static struct rx_core receiver;
@@ -36,7 +37,7 @@ static int uart_get(uint8_t *b){
     return 1;
 }
 /* No blocking transmit loop. A single bounded reply buffer is drained by
- * the main loop, with receive polling between bytes. */
+ * the main loop, without a blocking serial transmit wait. */
 static uint8_t reply[2u*GF_MAX_BODY+2u],reply_n,reply_at;
 static void push(uint8_t b){
     if(b==GF_FLAG||b==GF_ESC){reply[reply_n++]=GF_ESC;b^=0x20u;}
@@ -60,7 +61,7 @@ static void put32(uint8_t *p,uint32_t v){
 }
 /* Only fixed local controller register operations. No arbitrary host SPI.
  * Reset leaves MCP2515 in configuration mode. This candidate intentionally
- * stays there; passive listen-only activation is a separate qualification. */
+ * starts there and permits only a bounded listen-only sample. */
 static int config_check(void){
     uint8_t tx[1]={0xc0},rx[1];
     if(gf_spi_exchange(0,tx,rx,1))return -1;
@@ -70,17 +71,37 @@ static int config_check(void){
     if(gf_spi_exchange(0,cmd,resp,3))return -1;
     return ((resp[2]&0xe0u)==0x80u)?0:-1;
 }
+static uint16_t tick(void){return TCNT1;}
 static void dispatch(void){
     const uint8_t *p=parser.body;
     if(reply_at!=reply_n){sat(&parser_errors);return;}
     if(p[6]!=0){uint8_t e=1;answer(0xff,p+2,&e,1);return;}
     if(p[1]==1){
-        const uint8_t ident[5]={'G','F','0','1',1};
+        const uint8_t ident[5]={'G','F','0','1',2};
         answer(0x81,p+2,ident,5);
     }else if(p[1]==2){
         uint8_t data[10]={passive_ok,receiver.fault};
         put32(data+2,uart_errors);put32(data+6,parser_errors);
         answer(0x82,p+2,data,10);
+    }else if(p[1]==3){
+        uint8_t data[30]={0},restored=0;
+        int result=listen_sample(&receiver,tick,&restored);
+        data[0]=(result<0)?2:(uint8_t)result;
+        data[1]=restored;
+        if(result==1){
+            struct frame f;
+            data[2]=receiver.count;
+            if(rx_pop(&receiver,&f)){
+                data[3]=(uint8_t)(f.ext|(f.rtr<<1));
+                put32(data+4,f.id);data[8]=f.dlc;data[9]=f.rtr?0:f.len;
+                for(uint8_t i=0;i<data[9];i++)data[10+i]=f.data[i];
+            }else{data[0]=2;data[2]=0;receiver.fault=1;}
+        }
+        receiver.head=receiver.count=0;
+        put32(data+18,receiver.hw_overflow);
+        put32(data+22,receiver.sw_overflow);
+        put32(data+26,receiver.io_errors);
+        answer(0x83,p+2,data,30);
     }else{
         uint8_t e=2;answer(0xff,p+2,&e,1);
     }
@@ -92,7 +113,7 @@ int main(void){
     gf_spi_init();
     passive_ok=(config_check()==0);
     if(!passive_ok)receiver.fault=1;
-    /* Controller is not armed. No active or listen-only mode is entered. */
+    /* Only explicit bounded silent samples; no normal mode or TX. */
     for(;;){
         uint8_t b;int r=uart_get(&b);uint16_t now=TCNT1;
         if(r<0)gf_reset(&parser);
