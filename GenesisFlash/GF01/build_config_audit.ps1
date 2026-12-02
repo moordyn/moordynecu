@@ -35,5 +35,5 @@ $unresolved = & (Join-Path $ToolBin 'avr-nm.exe') -u $elf
 if ($LASTEXITCODE -ne 0 -or $unresolved) {throw "unresolved symbols: $unresolved"}
 & (Join-Path $ToolBin 'avr-objdump.exe') -f $elf
 if ($LASTEXITCODE -ne 0) {throw 'ELF inspection failed'}
-Write-Output "PASS: config-only audit ELF; flash=$flash static SRAM=$sram; no unresolved symbols"
-Write-Output 'NOT FOR FLASH: no adapter package or active CAN implementation.'
+Write-Output "PASS: passive audit ELF; flash=$flash static SRAM=$sram; no unresolved symbols"
+Write-Output 'NOT FOR FLASH: no adapter package or CAN transmit implementation.'
