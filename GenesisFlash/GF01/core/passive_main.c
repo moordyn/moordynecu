@@ -1,0 +1,107 @@
+/* GF01 fixed-rate UART and passive application integration.
+ * Engineering link candidate, not a deployment image.
+ * No CAN transmission commands, no ECU operations. */
+#ifndef __AVR_ATmega162__
+#error ATmega162 required
+#endif
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/wdt.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "framing.c"
+#include "rx_core.c"
+void gf_spi_init(void);
+int gf_spi_exchange(void *,const uint8_t *,uint8_t *,size_t);
+
+#define BAUD_DIV 1u /* 230400 at inferred 7.3728 MHz, normal speed */
+#define DEADLINE_TICKS 30000u
+static struct gf_parser parser;
+static struct rx_core receiver;
+static uint16_t uart_last;
+static uint32_t uart_errors, parser_errors;
+static uint8_t passive_ok;
+static void sat(uint32_t *v){if(*v!=UINT32_MAX)++*v;}
+static void uart_init(void){
+    UCSR0B=0; UCSR0A=0; UBRR0H=0; UBRR0L=BAUD_DIV;
+    UCSR0C=(1u<<URSEL0)|(1u<<UCSZ01)|(1u<<UCSZ00);
+    UCSR0B=(1u<<RXEN0)|(1u<<TXEN0);
+    TCCR1A=0; TCCR1B=(1u<<CS11); TCNT1=0;
+}
+static int uart_get(uint8_t *b){
+    uint8_t s=UCSR0A;
+    if(!(s&(1u<<RXC0)))return 0;
+    *b=UDR0;
+    if(s&((1u<<FE0)|(1u<<DOR0)|(1u<<UPE0))){sat(&uart_errors);return -1;}
+    return 1;
+}
+/* No blocking transmit loop. A single bounded reply buffer is drained by
+ * the main loop, with receive polling between bytes. */
+static uint8_t reply[2u*GF_MAX_BODY+2u],reply_n,reply_at;
+static void push(uint8_t b){
+    if(b==GF_FLAG||b==GF_ESC){reply[reply_n++]=GF_ESC;b^=0x20u;}
+    reply[reply_n++]=b;
+}
+static void answer(uint8_t kind,const uint8_t *seq,const uint8_t *data,uint8_t n){
+    uint8_t body[GF_HEAD+GF_MAX_PAYLOAD];
+    if(n>GF_MAX_PAYLOAD||reply_at!=reply_n)return;
+    body[0]=1;body[1]=kind;
+    for(uint8_t i=0;i<4;i++)body[i+2]=seq[i];
+    body[6]=n;
+    for(uint8_t i=0;i<n;i++)body[7+i]=data[i];
+    uint16_t c=gf_crc(body,GF_HEAD+n);
+    reply_at=reply_n=0;reply[reply_n++]=GF_FLAG;
+    for(uint8_t i=0;i<GF_HEAD+n;i++)push(body[i]);
+    push((uint8_t)(c>>8));push((uint8_t)c);
+    reply[reply_n++]=GF_FLAG;
+}
+static void put32(uint8_t *p,uint32_t v){
+    for(uint8_t i=0;i<4;i++){p[i]=(uint8_t)v;v>>=8;}
+}
+/* Only fixed local controller register operations. No arbitrary host SPI.
+ * Reset leaves MCP2515 in configuration mode. This candidate intentionally
+ * stays there; passive listen-only activation is a separate qualification. */
+static int config_check(void){
+    uint8_t tx[1]={0xc0},rx[1];
+    if(gf_spi_exchange(0,tx,rx,1))return -1;
+    uint16_t start=TCNT1;
+    while((uint16_t)(TCNT1-start)<2000u){}
+    uint8_t cmd[3]={3,0x0e,0},resp[3];
+    if(gf_spi_exchange(0,cmd,resp,3))return -1;
+    return ((resp[2]&0xe0u)==0x80u)?0:-1;
+}
+static void dispatch(void){
+    const uint8_t *p=parser.body;
+    if(reply_at!=reply_n){sat(&parser_errors);return;}
+    if(p[6]!=0){uint8_t e=1;answer(0xff,p+2,&e,1);return;}
+    if(p[1]==1){
+        const uint8_t ident[5]={'G','F','0','1',1};
+        answer(0x81,p+2,ident,5);
+    }else if(p[1]==2){
+        uint8_t data[10]={passive_ok,receiver.fault};
+        put32(data+2,uart_errors);put32(data+6,parser_errors);
+        answer(0x82,p+2,data,10);
+    }else{
+        uint8_t e=2;answer(0xff,p+2,&e,1);
+    }
+}
+int main(void){
+    cli(); MCUCSR=0; wdt_disable();
+    uart_init();gf_reset(&parser);
+    receiver.spi=gf_spi_exchange;
+    gf_spi_init();
+    passive_ok=(config_check()==0);
+    if(!passive_ok)receiver.fault=1;
+    /* Controller is not armed. No active or listen-only mode is entered. */
+    for(;;){
+        uint8_t b;int r=uart_get(&b);uint16_t now=TCNT1;
+        if(r<0)gf_reset(&parser);
+        if(parser.active&&(parser.used||parser.escape||parser.bad)&&
+           (uint16_t)(now-uart_last)>=DEADLINE_TICKS){gf_reset(&parser);sat(&parser_errors);}
+        if(r>0){
+            uart_last=now;enum gf_event e=gf_feed(&parser,b);
+            if(e==GF_FRAME)dispatch();else if(e==GF_BAD)sat(&parser_errors);
+        }
+        if(reply_at!=reply_n&&(UCSR0A&(1u<<UDRE0)))UDR0=reply[reply_at++];
+    }
+}
