@@ -12,6 +12,9 @@
 #include "framing.c"
 #include "rx_core.c"
 #include "listen_sample.h"
+#include "maintenance.h"
+volatile uint8_t gf_reset_flags __attribute__((section(".noinit"),used));
+static volatile uint16_t reset_marker __attribute__((section(".noinit")));
 void gf_spi_init(void);
 int gf_spi_exchange(void *,const uint8_t *,uint8_t *,size_t);
 
@@ -25,10 +28,12 @@ __asm__(
     "gf_early_watchdog:\n"
     "cli\n"
     "wdr\n"
+    "in r25, 0x34\n"
     "out 0x34, r1\n"
     "ldi r24, 0x18\n"
     "out 0x21, r24\n"
     "out 0x21, r1\n"
+    "sts gf_reset_flags, r25\n"
     ".popsection\n"
 );
 
@@ -38,7 +43,10 @@ static struct gf_parser parser;
 static struct rx_core receiver;
 static uint16_t uart_last;
 static uint32_t uart_errors, parser_errors;
-static uint8_t passive_ok;
+static uint8_t passive_ok, reset_pending, requested_reset;
+static struct gf_ticket ticket;
+static uint32_t elapsed_ticks, controller_resets;
+static uint16_t last_tick;
 static void sat(uint32_t *v){if(*v!=UINT32_MAX)++*v;}
 static void uart_init(void){
     UCSR0B=0; UCSR0A=0; UBRR0H=0; UBRR0L=BAUD_DIV;
@@ -89,12 +97,58 @@ static int config_check(void){
     return ((resp[2]&0xe0u)==0x80u)?0:-1;
 }
 static uint16_t tick(void){return TCNT1;}
+static uint32_t get32(const uint8_t *p){
+    return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
+}
+static void update_time(void){
+    uint16_t now=TCNT1;
+    elapsed_ticks+=(uint16_t)(now-last_tick);
+    last_tick=now;
+    gf_ticket_expire(&ticket,elapsed_ticks);
+}
+/* Explicit local controller recovery, never a vehicle ECU reset. */
+static void controller_reset(const uint8_t *seq){
+    uint8_t data[13]={0};
+    put32(data+1,receiver.hw_overflow);
+    put32(data+5,receiver.sw_overflow);
+    put32(data+9,receiver.io_errors);
+    gf_spi_init();
+    passive_ok=(config_check()==0);
+    receiver.fault=!passive_ok;
+    receiver.head=receiver.count=0;
+    if(passive_ok){
+        receiver.hw_overflow=receiver.sw_overflow=receiver.io_errors=0;
+        sat(&controller_resets);
+    }
+    data[0]=passive_ok;
+    answer(0x87,seq,data,13);
+}
 static void dispatch(void){
     const uint8_t *p=parser.body;
-    if(reply_at!=reply_n){sat(&parser_errors);return;}
-    if(p[6]!=0){uint8_t e=1;answer(0xff,p+2,&e,1);return;}
+    if(reply_at!=reply_n){sat(&parser_errors);gf_ticket_clear(&ticket);return;}
+    update_time();
+    uint8_t kind=p[1];
+    if(kind!=7&&kind!=8)gf_ticket_clear(&ticket);
+    if(p[6]!=(kind>=6&&kind<=8?4u:0u)){
+        gf_ticket_clear(&ticket);uint8_t e=1;answer(0xff,p+2,&e,1);return;
+    }
+    if(kind==6){
+        if(gf_ticket_issue(&ticket,get32(p+7),get32(p+2),elapsed_ticks)){
+            uint8_t e=3;answer(0xff,p+2,&e,1);return;
+        }
+        answer(0x86,p+2,p+7,4);return;
+    }
+    if(kind==7||kind==8){
+        if(gf_ticket_take(&ticket,get32(p+7),get32(p+2),elapsed_ticks)){
+            uint8_t e=3;answer(0xff,p+2,&e,1);return;
+        }
+        if(kind==7){controller_reset(p+2);return;}
+        uint8_t ok=1;
+        UCSR0A=(1u<<TXC0); /* clear stale TX-complete flag */
+        answer(0x88,p+2,&ok,1);reset_pending=1;return;
+    }
     if(p[1]==1){
-        const uint8_t ident[5]={'G','F','0','1',2};
+        const uint8_t ident[5]={'G','F','0','1',3};
         answer(0x81,p+2,ident,5);
     }else if(p[1]==2){
         uint8_t data[10]={passive_ok,receiver.fault};
@@ -105,6 +159,7 @@ static void dispatch(void){
         int result=listen_sample(&receiver,tick,&restored);
         data[0]=(result<0)?2:(uint8_t)result;
         data[1]=restored;
+        passive_ok=restored;
         if(result==1){
             struct frame f;
             data[2]=receiver.count;
@@ -119,26 +174,53 @@ static void dispatch(void){
         put32(data+22,receiver.sw_overflow);
         put32(data+26,receiver.io_errors);
         answer(0x83,p+2,data,30);
+    }else if(kind==4){
+        /* Capability bits 0..6: identity/status, sample, diagnostics,
+         * ticket, controller reset, adapter reset, watchdog. */
+        uint8_t data[8]={3,32,0x7f,0};
+        put32(data+4,460800UL);
+        answer(0x84,p+2,data,8);
+    }else if(kind==5){
+        uint8_t data[32]={gf_reset_flags,requested_reset,passive_ok,receiver.fault};
+        put32(data+4,elapsed_ticks);put32(data+8,controller_resets);
+        put32(data+12,uart_errors);put32(data+16,parser_errors);
+        put32(data+20,receiver.hw_overflow);put32(data+24,receiver.sw_overflow);
+        put32(data+28,receiver.io_errors);
+        answer(0x85,p+2,data,32);
     }else{
         uint8_t e=2;answer(0xff,p+2,&e,1);
     }
 }
 int main(void){
     cli(); /* Watchdog already handled by .init3. */
+    requested_reset=(gf_reset_flags&(1u<<WDRF))&&reset_marker==0x47a5u;
+    reset_marker=0;
     uart_init();gf_reset(&parser);
+    last_tick=TCNT1;
+    wdt_enable(WDTO_1S);
     receiver.spi=gf_spi_exchange;
     gf_spi_init();
     passive_ok=(config_check()==0);
     if(!passive_ok)receiver.fault=1;
     /* Only explicit bounded silent samples; no normal mode or TX. */
     for(;;){
+        update_time();
+        if(reset_pending){
+            if(reply_at!=reply_n&&(UCSR0A&(1u<<UDRE0)))UDR0=reply[reply_at++];
+            if(reply_at==reply_n&&(UCSR0A&(1u<<TXC0))){
+                reset_marker=0x47a5u;wdt_enable(WDTO_15MS);for(;;){}
+            }
+            /* If serial never completes, stop petting watchdog. */
+            continue;
+        }
+        wdt_reset();
         uint8_t b;int r=uart_get(&b);uint16_t now=TCNT1;
-        if(r<0)gf_reset(&parser);
+        if(r<0){gf_reset(&parser);gf_ticket_clear(&ticket);}
         if(parser.active&&(parser.used||parser.escape||parser.bad)&&
-           (uint16_t)(now-uart_last)>=DEADLINE_TICKS){gf_reset(&parser);sat(&parser_errors);}
+           (uint16_t)(now-uart_last)>=DEADLINE_TICKS){gf_reset(&parser);gf_ticket_clear(&ticket);sat(&parser_errors);}
         if(r>0){
             uart_last=now;enum gf_event e=gf_feed(&parser,b);
-            if(e==GF_FRAME)dispatch();else if(e==GF_BAD)sat(&parser_errors);
+            if(e==GF_FRAME)dispatch();else if(e==GF_BAD){sat(&parser_errors);gf_ticket_clear(&ticket);}
         }
         if(reply_at!=reply_n&&(UCSR0A&(1u<<UDRE0)))UDR0=reply[reply_at++];
     }
