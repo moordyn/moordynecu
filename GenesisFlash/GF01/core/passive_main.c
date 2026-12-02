@@ -15,6 +15,23 @@
 void gf_spi_init(void);
 int gf_spi_exchange(void *,const uint8_t *,uint8_t *,size_t);
 
+/* avr-libc .init3 runs after zero register/stack initialization and
+ * before data copy/BSS clear. Fall through to the next startup section.
+ * HW46 prior source and iom162.h agree on MCUCSR=0x34, WDTCR=0x21.
+ * No calls, return, stack, or uninitialized data access here. */
+__asm__(
+    ".pushsection .init3, \"ax\", @progbits\n"
+    ".global gf_early_watchdog\n"
+    "gf_early_watchdog:\n"
+    "cli\n"
+    "wdr\n"
+    "out 0x34, r1\n"
+    "ldi r24, 0x18\n"
+    "out 0x21, r24\n"
+    "out 0x21, r1\n"
+    ".popsection\n"
+);
+
 #define BAUD_DIV 0u /* 460800 at inferred 7.3728 MHz, normal speed */
 #define DEADLINE_TICKS 30000u
 static struct gf_parser parser;
@@ -107,7 +124,7 @@ static void dispatch(void){
     }
 }
 int main(void){
-    cli(); MCUCSR=0; wdt_disable();
+    cli(); /* Watchdog already handled by .init3. */
     uart_init();gf_reset(&parser);
     receiver.spi=gf_spi_exchange;
     gf_spi_init();
