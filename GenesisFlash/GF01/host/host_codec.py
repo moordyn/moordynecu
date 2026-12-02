@@ -70,38 +70,66 @@ class ConfigSession:
         self.pending = None
         self.faulted = False
         self.identified = False
-    def request(self, kind):
-        if kind not in (1, 2, 3) or self.faulted or self.pending is not None:
+        self.ticket = None
+    def request(self, kind, token=None):
+        if kind not in range(1,9) or self.faulted or self.pending is not None:
             raise RuntimeError("request refused")
-        if kind == 3 and not self.identified:
-            raise RuntimeError("identity required before sample")
+        if kind >= 3 and not self.identified:
+            raise RuntimeError("identity required before maintenance or sample")
         if self.next_seq > 0xffffffff:
             raise RuntimeError("sequence exhausted")
-        f = Frame(kind, self.next_seq)
+        payload = b""
+        if kind == 6:
+            if not isinstance(token,int) or not 0 < token <= 0xffffffff or self.next_seq == 0xffffffff:
+                raise RuntimeError("invalid maintenance token")
+            payload = struct.pack("<I", token)
+        elif kind in (7,8):
+            if self.ticket is None or self.ticket[1] != self.next_seq:
+                raise RuntimeError("maintenance ticket required")
+            payload = self.ticket[0]
+        self.ticket = None
+        f = Frame(kind, self.next_seq, payload)
         self.pending = f
         self.next_seq += 1
         return encode(f)
     def fault(self):
         self.faulted = True
         self.pending = None
+        self.ticket = None
     def accept(self, f):
         q = self.pending
         if self.faulted or q is None or f.seq != q.seq or f.kind != (q.kind | 0x80):
             self.fault()
             raise RuntimeError("unexpected response; session stopped")
         if q.kind == 1:
-            valid = f.payload == b"GF01\x02"
+            valid = f.payload == b"GF01\x03"
             result = f.payload
         elif q.kind == 2:
             valid = len(f.payload) == 10 and f.payload[0] in (0,1) and f.payload[1] in (0,1)
             result = struct.unpack("<BBII", f.payload) if valid else None
-        else:
+        elif q.kind == 3:
             try:
                 result = decode_sample(f.payload)
                 valid = True
             except ValueError:
                 valid = False
                 result = None
+        elif q.kind == 4:
+            valid = len(f.payload) == 8
+            result = struct.unpack("<BBHI", f.payload) if valid else None
+            valid = valid and result == (3,32,0x7f,460800)
+        elif q.kind == 5:
+            valid = len(f.payload) == 32 and all(v in (0,1) for v in f.payload[1:4])
+            result = struct.unpack("<BBBB7I", f.payload) if valid else None
+        elif q.kind == 6:
+            valid = f.payload == q.payload
+            result = f.payload
+        elif q.kind == 7:
+            valid = len(f.payload) == 13 and f.payload[0] in (0,1)
+            result = struct.unpack("<BIII",f.payload) if valid else None
+        else:
+            valid = f.payload == b"\x01"
+            result = f.payload
         if not valid:
             self.fault()
             raise RuntimeError("invalid response payload")
@@ -112,6 +140,10 @@ class ConfigSession:
             self.fault()
         elif q.kind == 3 and result["status"] == 2:
             self.fault()
+        elif q.kind == 6:
+            self.ticket = (q.payload,q.seq+1)
+        elif q.kind in (7,8):
+            self.fault()  # fresh session after any maintenance reset
         return result
 
 def decode_sample(p):
@@ -164,20 +196,20 @@ def selftest():
     s = ConfigSession()
     assert Parser().feed(s.request(1)) == [Frame(1,0)]
     bad(lambda:s.request(2))
-    assert s.accept(Frame(0x81,0,b"GF01\x02")) == b"GF01\x02"
+    assert s.accept(Frame(0x81,0,b"GF01\x03")) == b"GF01\x03"
     s.request(2)
     assert s.accept(Frame(0x82,1,struct.pack("<BBII",1,0,7,9))) == (1,0,7,9)
     bad(lambda:s.accept(Frame(0x82,1,bytes(10))))
     bad(lambda:s.request(1))
-    for response in (Frame(0x81,1,b"GF01\x02"),Frame(0x81,0,b"wrong"),Frame(0xff,0,b"\x02")):
+    for response in (Frame(0x81,1,b"GF01\x03"),Frame(0x81,0,b"wrong"),Frame(0xff,0,b"\x02")):
         s=ConfigSession();s.request(1)
         bad(lambda:s.accept(response));assert s.faulted
     s=ConfigSession();s.request(1);s.fault();bad(lambda:s.request(1))
     s=ConfigSession();s.next_seq=0xffffffff;s.request(1)
-    s.accept(Frame(0x81,0xffffffff,b"GF01\x02"));bad(lambda:s.request(1))
+    s.accept(Frame(0x81,0xffffffff,b"GF01\x03"));bad(lambda:s.request(1))
     print("PASS: identity/status, stale reply, invalid identity, timeout, sequence exhaustion")
     s=ConfigSession();bad(lambda:s.request(3));s.request(1)
-    s.accept(Frame(0x81,0,b"GF01\x02"));s.request(3)
+    s.accept(Frame(0x81,0,b"GF01\x03"));s.request(3)
     sample=struct.pack("<BBBBIBB8sIII",1,1,2,0,0x6a1,8,8,b"12345678",0,0,0)
     assert s.accept(Frame(0x83,1,sample))["data"] == b"12345678"
     s.request(3)
@@ -189,9 +221,24 @@ def selftest():
     bad(lambda:s.request(3))
     for pos, val in ((0,3),(1,0),(2,3),(3,4),(8,16),(9,9),(18,1)):
         v=bytearray(sample);v[pos]=val
-        s=ConfigSession();s.request(1);s.accept(Frame(0x81,0,b"GF01\x02"));s.request(3)
+        s=ConfigSession();s.request(1);s.accept(Frame(0x81,0,b"GF01\x03"));s.request(3)
         bad(lambda:s.accept(Frame(0x83,1,bytes(v))))
         assert s.faulted
     print("PASS: sample, timeout, fault latch, invalid sample status/frame/counters")
+    for kind in (7,8):
+        s=ConfigSession();s.request(1);s.accept(Frame(0x81,0,b"GF01\x03"))
+        bad(lambda:s.request(kind))
+        s.request(4);assert s.accept(Frame(0x84,1,struct.pack("<BBHI",3,32,127,460800)))==(3,32,127,460800)
+        s.request(5);assert s.accept(Frame(0x85,2,bytes(32)))==(0,)*11
+        token=0x12345678
+        s.request(6,token);s.accept(Frame(0x86,3,struct.pack("<I",token)))
+        assert Parser().feed(s.request(kind)) == [Frame(kind,4,struct.pack("<I",token))]
+        reply=struct.pack("<BIII",1,1,2,3) if kind==7 else b"\x01"
+        s.accept(Frame(kind|128,4,reply));assert s.faulted
+        bad(lambda:s.request(kind))
+    s=ConfigSession();s.request(1);s.accept(Frame(0x81,0,b"GF01\x03"))
+    s.request(6,1);bad(lambda:s.accept(Frame(0x86,1,bytes(4))))
+    assert s.faulted
+    print("PASS: capability/diagnostic decoding, guarded resets, wrong ticket, fresh session required")
 if __name__ == "__main__":
     selftest()
