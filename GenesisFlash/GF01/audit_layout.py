@@ -23,7 +23,7 @@ def audit(blob):
         return strings[s[0]:].split(b'\0',1)[0].decode('ascii')
     sec = {name(s):s for s in sections}
     text, data, bss = [sec[k] for k in ('.text','.data','.bss')]
-    require(text[3] == 0 and text[5] >= 0x88, 'vector table not at flash origin')
+    require(text[3] == 0 and text[5] >= 0x8e, 'vector table not at flash origin')
     require(data[3] == 0x800100 and bss[3] == data[3]+data[5], 'unexpected SRAM layout')
     static = data[5]+bss[5]+(sec.get('.noinit',[0]*10)[5])
     require(static <= 512 and bss[3]+bss[5] <= 0x800500, 'SRAM budget exceeded')
@@ -41,8 +41,11 @@ def audit(blob):
     code = blob[text[4]:text[4]+text[5]]
     require(code[:4] == bytes.fromhex('0c943800'), 'unexpected reset vector')
     # Existing compiler/startup layout: reset prologue, stack 0x04ff,
-    # and six contiguous instructions before .data initialization.
-    require(code[0x70:0x88] == bytes.fromhex('11241fbecfefd4e0debfcdbff894a89514be88e181bd11bc'), 'early startup instruction sequence changed')
+    # Capture MCUCSR before clearing it, disable watchdog, then store in .noinit.
+    require(code[0x70:0x8c] == bytes.fromhex('11241fbecfefd4e0debfcdbff894a89594b714be88e181bd11bc9093'), 'early startup instruction sequence changed')
+    noinit = sec.get('.noinit')
+    require(noinit is not None and noinit[3] == bss[3]+bss[5] and noinit[5] == 3, 'unexpected reset retention layout')
+    require(int.from_bytes(code[0x8c:0x8e], 'little') == noinit[3]-0x800000+2, 'reset flags store target changed')
     print(f'PASS: AVR layout, early watchdog, application load end 0x{flash_end:04X}, static SRAM {static}')
     return flash_end,static
 
