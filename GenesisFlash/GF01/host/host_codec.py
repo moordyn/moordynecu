@@ -63,15 +63,18 @@ class Parser:
         return frames
 
 class ConfigSession:
-    """Correlate config-only status and identity replies.
+    """Correlate bounded passive sample, status and identity replies.
     No retries, no generic command submission or device IO."""
     def __init__(self):
         self.next_seq = 0
         self.pending = None
         self.faulted = False
+        self.identified = False
     def request(self, kind):
-        if kind not in (1, 2) or self.faulted or self.pending is not None:
+        if kind not in (1, 2, 3) or self.faulted or self.pending is not None:
             raise RuntimeError("request refused")
+        if kind == 3 and not self.identified:
+            raise RuntimeError("identity required before sample")
         if self.next_seq > 0xffffffff:
             raise RuntimeError("sequence exhausted")
         f = Frame(kind, self.next_seq)
@@ -87,16 +90,48 @@ class ConfigSession:
             self.fault()
             raise RuntimeError("unexpected response; session stopped")
         if q.kind == 1:
-            valid = f.payload == b"GF01\x01"
+            valid = f.payload == b"GF01\x02"
             result = f.payload
-        else:
+        elif q.kind == 2:
             valid = len(f.payload) == 10 and f.payload[0] in (0,1) and f.payload[1] in (0,1)
             result = struct.unpack("<BBII", f.payload) if valid else None
+        else:
+            try:
+                result = decode_sample(f.payload)
+                valid = True
+            except ValueError:
+                valid = False
+                result = None
         if not valid:
             self.fault()
             raise RuntimeError("invalid response payload")
         self.pending = None
+        if q.kind == 1:
+            self.identified = True
+        elif q.kind == 2 and (not result[0] or result[1]):
+            self.fault()
+        elif q.kind == 3 and result["status"] == 2:
+            self.fault()
         return result
+
+def decode_sample(p):
+    if len(p) != 30:
+        raise ValueError("sample size")
+    status, restored, count, flags, ident, dlc, length, data, hw, sw, spi = struct.unpack("<BBBBIBB8sIII", p)
+    if status not in (0, 1, 2) or restored not in (0, 1):
+        raise ValueError("sample status")
+    if status != 2 and (not restored or hw or sw or spi):
+        raise ValueError("unreliable sample")
+    if status == 1:
+        if count not in (1, 2) or flags > 3 or ident > (0x1fffffff if flags & 1 else 0x7ff):
+            raise ValueError("sample frame")
+        if dlc > 15 or length != (0 if flags & 2 else min(dlc, 8)) or any(data[length:]):
+            raise ValueError("sample DLC/padding")
+    elif count or flags or ident or dlc or length or any(data):
+        raise ValueError("unexpected frame on timeout/fault")
+    return dict(status=status, restored=bool(restored), count=count, flags=flags, id=ident, dlc=dlc,
+                data=data[:length], hardware_overflows=hw, software_overflows=sw, spi_errors=spi,
+                complete_capture=False)
 
 def selftest():
     assert binascii.crc_hqx(b"123456789",0xffff) == 0x29b1
@@ -129,17 +164,34 @@ def selftest():
     s = ConfigSession()
     assert Parser().feed(s.request(1)) == [Frame(1,0)]
     bad(lambda:s.request(2))
-    assert s.accept(Frame(0x81,0,b"GF01\x01")) == b"GF01\x01"
+    assert s.accept(Frame(0x81,0,b"GF01\x02")) == b"GF01\x02"
     s.request(2)
     assert s.accept(Frame(0x82,1,struct.pack("<BBII",1,0,7,9))) == (1,0,7,9)
     bad(lambda:s.accept(Frame(0x82,1,bytes(10))))
     bad(lambda:s.request(1))
-    for response in (Frame(0x81,1,b"GF01\x01"),Frame(0x81,0,b"wrong"),Frame(0xff,0,b"\x02")):
+    for response in (Frame(0x81,1,b"GF01\x02"),Frame(0x81,0,b"wrong"),Frame(0xff,0,b"\x02")):
         s=ConfigSession();s.request(1)
         bad(lambda:s.accept(response));assert s.faulted
     s=ConfigSession();s.request(1);s.fault();bad(lambda:s.request(1))
     s=ConfigSession();s.next_seq=0xffffffff;s.request(1)
-    s.accept(Frame(0x81,0xffffffff,b"GF01\x01"));bad(lambda:s.request(1))
+    s.accept(Frame(0x81,0xffffffff,b"GF01\x02"));bad(lambda:s.request(1))
     print("PASS: identity/status, stale reply, invalid identity, timeout, sequence exhaustion")
+    s=ConfigSession();bad(lambda:s.request(3));s.request(1)
+    s.accept(Frame(0x81,0,b"GF01\x02"));s.request(3)
+    sample=struct.pack("<BBBBIBB8sIII",1,1,2,0,0x6a1,8,8,b"12345678",0,0,0)
+    assert s.accept(Frame(0x83,1,sample))["data"] == b"12345678"
+    s.request(3)
+    timeout=struct.pack("<BBBBIBB8sIII",0,1,0,0,0,0,0,bytes(8),0,0,0)
+    assert s.accept(Frame(0x83,2,timeout))["status"] == 0
+    s.request(3)
+    fault=struct.pack("<BBBBIBB8sIII",2,0,0,0,0,0,0,bytes(8),1,0,1)
+    assert s.accept(Frame(0x83,3,fault))["status"] == 2 and s.faulted
+    bad(lambda:s.request(3))
+    for pos, val in ((0,3),(1,0),(2,3),(3,4),(8,16),(9,9),(18,1)):
+        v=bytearray(sample);v[pos]=val
+        s=ConfigSession();s.request(1);s.accept(Frame(0x81,0,b"GF01\x02"));s.request(3)
+        bad(lambda:s.accept(Frame(0x83,1,bytes(v))))
+        assert s.faulted
+    print("PASS: sample, timeout, fault latch, invalid sample status/frame/counters")
 if __name__ == "__main__":
     selftest()
