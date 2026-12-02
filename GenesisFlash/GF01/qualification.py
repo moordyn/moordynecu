@@ -7,7 +7,10 @@ import json
 import secrets
 import struct
 import time
+import sys
 from pathlib import Path
+# Support both the repository tree and the flat private lab directory.
+sys.path.insert(0,str(Path(__file__).resolve().parent / 'host'))
 from host_codec import Frame, Parser, ConfigSession, encode
 
 def require(ok,message):
@@ -26,6 +29,7 @@ class Mock:
         self.uptime+=100
         if k==1:p=b"GF01\x04"
         elif k==2:p=struct.pack("<BBII",1,0,0,0)
+        elif k==3:p=bytes((0,1))+bytes(28)
         elif k==4:p=struct.pack("<BBHI",4,32,1023,460800)
         elif k==5:p=struct.pack("<BBBB7I",8 if self.reset_count else 1,int(bool(self.reset_count)),1,0,self.uptime,self.ctrl,0,0,0,0,0)
         elif k==6:self.ticket=(f.payload,f.seq+1);p=f.payload
@@ -113,6 +117,8 @@ def qualify(link,image,count,resets,settle=0):
         require(actual==image,"application readback differs")
     reg=request(9)
     require(reg[0]==1 and reg[1]&0xe0==0x80,"controller config readback")
+    sample=request(3)
+    require(sample["status"]==0 and sample["restored"],"isolated sample was not empty/restored")
     prev=None
     for i in range(count):
         if i%16==0:
