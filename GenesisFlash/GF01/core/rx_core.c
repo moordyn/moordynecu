@@ -2,7 +2,6 @@
  * No controller configuration, transmission or ECU operations. */
 #include <stdint.h>
 #include <stddef.h>
-#include <string.h>
 #define CAP 8u
 struct frame { uint32_t id; uint8_t ext,rtr,dlc,len,data[8]; };
 /* Exchange must hold CS for all n bytes and deassert it on return.
@@ -34,7 +33,7 @@ static int take(struct rx_core *s,unsigned b){
     if(f.ext)f.id=(f.id<<18)|((uint32_t)(p[1]&3u)<<16)|((uint32_t)p[2]<<8)|p[3];
     f.rtr=(f.ext?(p[4]&0x40u):(p[1]&0x10u))!=0;
     f.dlc=p[4]&15u; f.len=f.dlc>8?8:f.dlc;
-    if(!f.rtr)memcpy(f.data,p+5,f.len);
+    if(!f.rtr)for(unsigned i=0;i<f.len;i++)f.data[i]=p[5+i];
     s->q[(s->head+s->count)%CAP]=f;s->count++;s->queued++;return 0;
 }
 /* Single owner only. Read at most two buffers per invocation. A fresh
@@ -54,6 +53,7 @@ int rx_pop(struct rx_core *s,struct frame *f){
     *f=s->q[s->head];s->head=(s->head+1u)%CAP;s->count--;return 1;
 }
 #ifdef GF01_TEST
+#include <string.h>
 #include <assert.h>
 #include <stdio.h>
 struct mock {uint8_t flags,errors,arrive,fail;uint8_t raw[2][13];unsigned reads[2];};
