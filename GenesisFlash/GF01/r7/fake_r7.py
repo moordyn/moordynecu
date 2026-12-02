@@ -12,6 +12,74 @@ class FakeEcu:
     def __init__(self, calibration=None, rom=None, cal_id=b"KCC0RP1B691P100"):
         self.cal = calibration; self.rom = rom; self.cal_id = cal_id
         self.ccp_connected = False; self.mta = 0; self.pending_cf = None
+        # KWP programming model (SIM2K-style per GKFlasher; NOT confirmed for SIM2K-141)
+        self.session = 0x81; self.unlocked = False; self.seed = 0x1234
+        self.boot_mode = False          # set by erase; cleared only by a verified write
+        self.cursor = None; self.end = None; self.power_cut = False; self.cut_after_blocks = None
+        self.blocks = 0
+
+    def cal_crc_ok(self):
+        import struct as st
+        b = self.cal
+        stored, n = st.unpack_from(">II", b, 0x1c4)
+        rs = [st.unpack_from(">II", b, 0x1cc + 8 * i) for i in range(n)]
+        c = 0
+        for s, e in rs:
+            for v in b[s - 0x840000:e - 0x840000 + 1]:
+                c ^= v << 24
+                for _ in range(8):
+                    c = ((c << 1) ^ (0x04c11db7 if c & 0x80000000 else 0)) & 0xffffffff
+        return c == stored
+
+    def kwp(self, q):
+        """Returns a response, or None for services handled elsewhere."""
+        neg = lambda code: bytes([0x7f, q[0], code])
+        s = q[0]
+        if self.boot_mode and s not in (0x10, 0x27, 0x31, 0x34, 0x36, 0x37, 0x3e, 0x11):
+            return neg(0x22)                                  # program not runnable
+        if s == 0x3e: return b"\x7e\x01"
+        if s == 0x1a: return bytes([0x5a, q[1]]) + (b"KCC0RP1B691P100" if q[1] == 0x96 else b"\x00")
+        if s == 0x23:
+            a = int.from_bytes(q[1:4], "big"); n = q[4]
+            if 0x840000 <= a and a + n <= 0x840000 + len(self.cal):
+                return b"\x63" + bytes(self.cal[a - 0x840000:a - 0x840000 + n])
+            return neg(0x31)
+        if s == 0x10:
+            if q[1] not in (0x81, 0x85): return neg(0x12)
+            self.session = q[1]; self.unlocked = False; return bytes([0x50, q[1]])
+        if s == 0x27:
+            if self.session != 0x85: return neg(0x80)
+            if q[1] == 1: return bytes([0x67, 1, self.seed >> 8, self.seed & 255])
+            from kwp_r7 import hyundai_key
+            if q[1] == 2 and int.from_bytes(q[2:4], "big") == hyundai_key(self.seed):
+                self.unlocked = True; return b"\x67\x02\x34"
+            return neg(0x35)
+        if s == 0x31:
+            if not self.unlocked: return neg(0x33)
+            if q[1] == 0x01:
+                self.cal[:] = b"\xff" * len(self.cal); self.boot_mode = True; return b"\x71\x01"
+            if q[1] == 0x02:
+                if self.cal_crc_ok():
+                    self.boot_mode = False; return b"\x71\x02"
+                return neg(0x22)
+            if q[1] == 0x03: return b"\x71\x03\x00\x01"
+            return neg(0x12)
+        if s == 0x34:
+            if not self.unlocked: return neg(0x33)
+            a = int.from_bytes(q[1:4], "big"); n = int.from_bytes(q[5:8], "big")
+            if not (0x840000 <= a and a + n <= 0x840000 + len(self.cal)): return neg(0x31)
+            self.cursor, self.end = a - 0x840000, a - 0x840000 + n; return b"\x74\xfe"
+        if s == 0x36:
+            if self.cursor is None: return neg(0x22)
+            if self.cut_after_blocks is not None and self.blocks >= self.cut_after_blocks:
+                self.power_cut = True; return None
+            d = q[1:]; self.cal[self.cursor:self.cursor + len(d)] = d; self.cursor += len(d); self.blocks += 1
+            return b"\x76"
+        if s == 0x37:
+            ok = self.cursor == self.end; self.cursor = None; return b"\x77" if ok else neg(0x22)
+        if s == 0x11:
+            self.session = 0x81; self.unlocked = False; return b"\x51\x01"
+        return None
 
     def on_frame(self, ident, data, now, emit):
         if ident == 0x6a0:
@@ -28,21 +96,37 @@ class FakeEcu:
                 seq = (seq + 1) & 15; pos += 7; t += st
             self.pending_cf = None
             return
-        if pci != 0:
+        if pci == 1:                                          # multi-frame request
+            self.rx_need = ((data[0] & 15) << 8) | data[1]; self.rx_buf = bytearray(data[2:8]); self.rx_seq = 1
+            emit(now + 0.0005, 0x7e8, bytes([0x30, 0, 0]).ljust(8, b"\0"))
             return
-        req = data[1:1 + (data[0] & 15)]
+        if pci == 2:
+            assert data[0] & 15 == self.rx_seq, "ISO-TP sequence from host"
+            self.rx_seq = (self.rx_seq + 1) & 15; self.rx_buf += data[1:8]
+            if len(self.rx_buf) < self.rx_need:
+                return
+            req = bytes(self.rx_buf[:self.rx_need])
+        elif pci == 0:
+            req = data[1:1 + (data[0] & 15)]
+        else:
+            return
+        if self.power_cut:
+            return                                            # ECU unpowered: silence
         if req[:1] == b"\x09":
-            if req[1] == 4:
+            if self.boot_mode:
+                resp = b"\x7f\x09\x22"
+            elif req[1] == 4:
                 resp = b"\x49\x04\x01" + self.cal_id.ljust(16, b"\0")
             elif req[1] == 6:
                 resp = b"\x49\x06\x01\x18\x71\xc1\x49"
             else:
                 resp = b"\x7f\x09\x12"
-        elif req[:1] == b"\x23" and self.rom is not None:
-            a = int.from_bytes(req[1:4], "big"); n = req[4]
-            resp = b"\x63" + self.rom[a:a + n] if a + n <= len(self.rom) else b"\x7f\x23\x31"
         else:
-            resp = bytes([0x7f, req[0], 0x11])
+            resp = self.kwp(req)
+            if self.power_cut:
+                return
+            if resp is None:
+                resp = bytes([0x7f, req[0], 0x11])
         if len(resp) <= 7:
             emit(now + 0.001, 0x7e8, bytes([len(resp)]) + resp.ljust(7, b"\0"))
         else:
@@ -61,7 +145,10 @@ class FakeEcu:
             data = bytes.fromhex("0000008401")
         elif cmd == 0x0f:
             a = int.from_bytes(d[4:8], "little") - 0x840000
-            data = self.cal[a:a + d[2]] if self.ccp_connected and 0 <= a else b""
+            if a < 0 and self.rom is not None and a + 0x840000 + d[2] <= len(self.rom):
+                data = bytes(self.rom[a + 0x840000:a + 0x840000 + d[2]])
+            else:
+                data = self.cal[a:a + d[2]] if self.ccp_connected and 0 <= a else b""
             err = 0 if data else 0x32
         elif cmd == 7:
             self.ccp_connected = False
@@ -123,6 +210,8 @@ class FakeR7:
                 elif self.ecu and self.on_bus:
                     self.ecu.on_frame(ident, p[3:11], self.now, self._emit)
                 out = b"\0\0\0\0\0\0" if (self.state == 3 or self.on_bus) else b"\x03\x08\x00\x80\x00\x00"
+                if self.state == 2 and self.on_bus and len(self.sent) % 5 == 0:
+                    out = b"\x04\x20\x00\x00\x00\x04"   # MLOA latched, delivered after auto-retry (seen on car)
         elif k == 18:
             n = min(2, len(self.queue)); body = b""
             for _ in range(n):

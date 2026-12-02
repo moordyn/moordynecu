@@ -142,10 +142,12 @@ class Session:
     # --- CAN link -----------------------------------------------------------
     def open(self, mode, rx_id=0, mask=0x7ff):
         p = struct.pack("<BHHBBB", mode, rx_id, mask, 0, 0, 0x5a if mode == NORMAL else 0)
+        self.pending_frames = []
         r = self.call(15, p)
         check(r[0] == 0 and r[1] == mode, f"CAN open failed: {STATUS.get(r[0], r[0])}, state {r[1]}")
 
     def close(self):
+        self.pending_frames = []
         r = self.call(16)
         check(r[0] == 0 and r[1] == 0, f"CAN close failed: {STATUS.get(r[0], r[0])}")
 
@@ -153,6 +155,13 @@ class Session:
         data = bytes(data)
         check(len(data) <= 8, "classic CAN payload")
         r = self.call(17, struct.pack("<HB", identifier, len(data)) + data.ljust(8, b"\0"))
+        # R7 firmware reports status 4 whenever TXB0CTRL bits 6:4 are nonzero. On a busy
+        # vehicle bus MLOA (0x20) stays latched after a lost-arbitration attempt even though
+        # automatic retransmission then succeeded (DS20001801: MLOA clears only when TXREQ is
+        # set again). Delivered = TXREQ clear, no ABTF/TXERR, TX0IF set. Seen on the car 2026-12-02.
+        if r[0] == 4 and r[1] & 0x78 == 0x20 and r[5] & 0x04:
+            self.lost_arbitration = getattr(self, "lost_arbitration", 0) + 1
+            return r
         if r[0]:
             raise LinkError(f"CAN send {identifier:#x} {STATUS.get(r[0], r[0])}: TXB0CTRL={r[1]:02x} "
                             f"EFLG={r[2]:02x} TEC={r[3]} REC={r[4]} CANINTF={r[5]:02x}")
