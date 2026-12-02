@@ -7,6 +7,7 @@
 #include <avr/io.h>
 #include <avr/interrupt.h>
 #include <avr/wdt.h>
+#include <avr/pgmspace.h>
 #include <stdint.h>
 #include <stddef.h>
 #include "framing.c"
@@ -44,6 +45,7 @@ static struct rx_core receiver;
 static uint16_t uart_last;
 static uint32_t uart_errors, parser_errors;
 static uint8_t passive_ok, reset_pending, requested_reset;
+static uint8_t boot_pending;
 static struct gf_ticket ticket;
 static uint32_t elapsed_ticks, controller_resets;
 static uint16_t last_tick;
@@ -128,8 +130,8 @@ static void dispatch(void){
     if(reply_at!=reply_n){sat(&parser_errors);gf_ticket_clear(&ticket);return;}
     update_time();
     uint8_t kind=p[1];
-    if(kind!=7&&kind!=8)gf_ticket_clear(&ticket);
-    if(p[6]!=(kind>=6&&kind<=8?4u:0u)){
+    if(kind!=7&&kind!=8&&kind!=12)gf_ticket_clear(&ticket);
+    if(p[6]!=((kind>=6&&kind<=8)||kind==12?4u:kind==10?2u:0u)){
         gf_ticket_clear(&ticket);uint8_t e=1;answer(0xff,p+2,&e,1);return;
     }
     if(kind==6){
@@ -138,17 +140,25 @@ static void dispatch(void){
         }
         answer(0x86,p+2,p+7,4);return;
     }
-    if(kind==7||kind==8){
+    if(kind==7||kind==8||kind==12){
         if(gf_ticket_take(&ticket,get32(p+7),get32(p+2),elapsed_ticks)){
             uint8_t e=3;answer(0xff,p+2,&e,1);return;
         }
         if(kind==7){controller_reset(p+2);return;}
+        if(kind==12){
+            /* Do not hand off while controller mode is unknown. */
+            uint8_t mode=0,ok=0;
+            if(!receiver.fault&&passive_ok&&sample_read(&receiver,0x0e,&mode)==0&&(mode&0xe0u)==0x80u){
+                ok=1;UCSR0A=(1u<<TXC0);boot_pending=1;
+            }
+            answer(0x8c,p+2,&ok,1);return;
+        }
         uint8_t ok=1;
         UCSR0A=(1u<<TXC0); /* clear stale TX-complete flag */
         answer(0x88,p+2,&ok,1);reset_pending=1;return;
     }
     if(p[1]==1){
-        const uint8_t ident[5]={'G','F','0','1',3};
+        const uint8_t ident[5]={'G','F','0','1',4};
         answer(0x81,p+2,ident,5);
     }else if(p[1]==2){
         uint8_t data[10]={passive_ok,receiver.fault};
@@ -177,7 +187,7 @@ static void dispatch(void){
     }else if(kind==4){
         /* Capability bits 0..6: identity/status, sample, diagnostics,
          * ticket, controller reset, adapter reset, watchdog. */
-        uint8_t data[8]={3,32,0x7f,0};
+        uint8_t data[8]={4,32,0xff,0x03};
         put32(data+4,460800UL);
         answer(0x84,p+2,data,8);
     }else if(kind==5){
@@ -187,6 +197,30 @@ static void dispatch(void){
         put32(data+20,receiver.hw_overflow);put32(data+24,receiver.sw_overflow);
         put32(data+28,receiver.io_errors);
         answer(0x85,p+2,data,32);
+    }else if(kind==9){
+        /* Read-only fixed register snapshot; no arbitrary SPI commands. */
+        static const uint8_t addresses[]={0x0e,0x0f,0x1c,0x1d,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x30,0x40,0x50,0x60,0x70};
+        uint8_t data[16]={0};
+        for(uint8_t i=0;i<sizeof addresses;i++){
+            if(sample_read(&receiver,addresses[i],&data[i+1])){
+                for(uint8_t j=1;j<sizeof data;j++)data[j]=0;
+                receiver.fault=1;break;
+            }
+            if(i==sizeof addresses-1)data[0]=1;
+        }
+        answer(0x89,p+2,data,sizeof data);
+    }else if(kind==10){
+        /* Read back only our application allocation, never boot/EEPROM. */
+        uint16_t at=(uint16_t)p[7]|((uint16_t)p[8]<<8);
+        if(at>=0x3c00u||at%30u){uint8_t e=4;answer(0xff,p+2,&e,1);return;}
+        uint8_t data[32]={p[7],p[8]};
+        uint8_t n=(0x3c00u-at<30u)?(uint8_t)(0x3c00u-at):30u;
+        for(uint8_t i=0;i<n;i++)data[2+i]=pgm_read_byte_near(at+i);
+        answer(0x8a,p+2,data,(uint8_t)(n+2));
+    }else if(kind==11){
+        /* Local UART/protocol timing echo, no controller IO. */
+        uint8_t data[8];put32(data,elapsed_ticks);put32(data+4,parser_errors);
+        answer(0x8b,p+2,data,8);
     }else{
         uint8_t e=2;answer(0xff,p+2,&e,1);
     }
@@ -205,9 +239,18 @@ int main(void){
     /* Only explicit bounded silent samples; no normal mode or TX. */
     for(;;){
         update_time();
-        if(reset_pending){
+        if(reset_pending||boot_pending){
             if(reply_at!=reply_n&&(UCSR0A&(1u<<UDRE0)))UDR0=reply[reply_at++];
             if(reply_at==reply_n&&(UCSR0A&(1u<<TXC0))){
+                if(boot_pending){
+                    /* Reference entry used by legacy HXC. UART TX drained,
+                     * watchdog off, SPI disabled, timer stopped. Bootloader
+                     * initializes its own UART and stack. Compile-only gate. */
+                    cli();wdt_disable();
+                    SPCR=0;PORTD|=(1u<<5);TCCR1B=0;
+                    __asm__ __volatile__("jmp 0x3c00" ::: "memory");
+                    __builtin_unreachable();
+                }
                 reset_marker=0x47a5u;wdt_enable(WDTO_15MS);for(;;){}
             }
             /* If serial never completes, stop petting watchdog. */
