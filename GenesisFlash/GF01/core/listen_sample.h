@@ -47,7 +47,7 @@ static int listen_sample(struct rx_core *r,gf_clock clock,uint8_t *restored){
     for(uint16_t i=0;i<128u;i++){
         if((uint16_t)(clock()-start)>=5000u){result=0;break;}
         int n=rx_poll(r);
-        if(n<0)break;
+        if(n<0){result=-1;break;}
         if(n>0){result=1;break;}
         result=0;
     }
